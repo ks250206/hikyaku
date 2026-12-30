@@ -1,0 +1,97 @@
+import std.bytes
+import std.crypto
+import std.http
+import std.net
+import std.url
+import std.web
+
+// Signatures follow https://www.standardwebhooks.com (symmetric, v1).
+
+const TOLERANCE_S: Int = 300
+
+/// The key behind a secret such as "whsec_MfKQ9r8G...".
+fn key_of(secret: String) -> Result[Array[Int], String] {
+  let encoded = secret.strip_prefix("whsec_").unwrap_or(secret)
+  let key = bytes.from_base64(encoded).map_err(fn(_: String) { "expected a base64 webhook secret" })?
+  if key.len() < 24 || key.len() > 64 {
+    return Err("expected a webhook secret of 24 to 64 bytes")
+  }
+  Ok(key)
+}
+
+fn signed(id: String, seconds: Int, body: String) -> Result[Array[Int], String] {
+  bytes.utf8(id + "." + seconds.to_string() + "." + body)
+}
+
+/// The value of the webhook-signature header.
+pub fn sign(secret: String, id: String, seconds: Int, body: String) -> Result[String, String] {
+  Ok("v1," + bytes.base64(crypto.hmac_sha256(key_of(secret)?, signed(id, seconds, body)?)?)?)
+}
+
+/// For the receiving side. True when one of the signatures matches and the
+/// request is at most 5 minutes old. `body` is the text exactly as received.
+pub fn verify(secret: String, headers: Array[(String, String)], body: String, now_ms: Int) -> Result[Bool, String] {
+  let key = key_of(secret)?
+  let (Some(id), Some(at), Some(list)) = (http.header(headers, "webhook-id"), http.header(headers, "webhook-timestamp"), http.header(headers, "webhook-signature")) else {
+    return Ok(false)
+  }
+  let Some(seconds) = at.to_int() else {
+    return Ok(false)
+  }
+  let now = now_ms / 1000
+  if seconds < now - TOLERANCE_S || seconds > now + TOLERANCE_S {
+    return Ok(false)
+  }
+  let content = signed(id, seconds, body)?
+  for item in list.split(" ") {
+    let Some(encoded) = item.strip_prefix("v1,") else { continue }
+    let Ok(tag) = bytes.from_base64(encoded) else { continue }
+    if tag.len() == 32 && crypto.hmac_sha256_verify(key, content, tag)? {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+pub struct Endpoint {
+  pub name: String,
+  secret: String,
+  secure: Bool,
+  host: String,
+  port: Int,
+  path: String,
+}
+
+pub fn endpoint(name: String, address: String, secret: String) -> Result[Endpoint, String] {
+  let _ = key_of(secret)?
+  let at = url.parse(address)?
+  if (at.scheme != "http" && at.scheme != "https") || at.host.is_empty() || at.userinfo.is_some() || at.fragment.is_some() {
+    return Err("expected a webhook URL such as https://example.com/hooks")
+  }
+  let secure = at.scheme == "https"
+  let path = match at.query {
+    Some(query) => at.path + "?" + query,
+    None => at.path,
+  }
+  Ok(Endpoint { name, secret, secure, host: at.host, port: at.port.unwrap_or(if secure { 443 } else { 80 }), path })
+}
+
+/// Any answer but 2xx is an error. Redirects are not followed.
+pub async fn post(to: Endpoint, id: String, seconds: Int, body: String) -> Result[Unit, String] effects { Async, Network } {
+  let numeric = to.host.starts_with("[") || to.host.chars().all(fn(c: Char) { (c >= '0' && c <= '9') || c == '.' })
+  let address = if numeric { to.host + ":" + to.port.to_string() } else {
+    await net.dns_resolve(to.host, to.port)?.first().ok_or("the webhook " + to.name + " has no permitted address")?
+  }
+  let req = http.post(to.path).with_json_body(body)?
+    .with_header("webhook-id", id)
+    .with_header("webhook-timestamp", seconds.to_string())
+    .with_header("webhook-signature", sign(to.secret, id, seconds, body)?)
+  // Only the status counts, so the size of the answer must not matter.
+  let options = web.stream_options()
+  let reply = if to.secure { await web.https_stream(to.host, address, req, options)? } else { await web.request_stream(address, req, options)? }
+  let _ = await web.abort_stream(reply.body)
+  if reply.status < 200 || reply.status > 299 {
+    return Err("the webhook " + to.name + " answered " + reply.status.to_string())
+  }
+  Ok(())
+}

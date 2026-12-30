@@ -1,0 +1,146 @@
+import std.db
+import std.email
+import std.serde
+import std.time
+import outbox.{Outbox, now}
+import webhook.{Endpoint, endpoint, post}
+import tehai
+
+struct Mailer {
+  server: email.SmtpServer,
+  from: email.Address,
+}
+
+/// Sends the waiting deliveries. Mails and webhooks are left waiting unless the
+/// courier knows how to send them, so separate processes can share the work.
+pub struct Courier {
+  outbox: Outbox,
+  mailer: Option[Mailer],
+  endpoints: Array[Endpoint],
+  timeout_ms: Int,
+  base_ms: Int,
+  max_ms: Int,
+}
+
+/// Each attempt is stopped after 30 seconds. Retries wait from 5 seconds up to 1 hour.
+pub fn courier(outbox: Outbox) -> Courier {
+  Courier { outbox, mailer: None, endpoints: [], timeout_ms: 30000, base_ms: 5000, max_ms: 3600000 }
+}
+
+struct Letter {
+  id: Int,
+  address: String,
+  kind: String,
+  title: String,
+  body: String,
+  data: Option[String],
+  created_at: Int,
+}
+
+/// The same for every attempt, and different after the database is recreated.
+fn stable_id(letter: Letter) -> String { letter.created_at.to_string() + "-" + letter.id.to_string() }
+
+pub fn mail_of(from: email.Address, to: String, title: String, body: String, id: String, created_at: Int) -> Result[email.Message, String] {
+  Ok(email.message(from, [email.validate_address(to)?], title)
+      .with_text(body)
+      .with_date(email.format_date(created_at / 1000, 0)?)
+      .with_message_id(email.message_id("hikyaku-" + id, from.domain)?)
+      .with_header("Auto-Submitted", "auto-generated"))
+}
+
+pub fn event_of(kind: String, title: String, body: String, data: Option[String], created_at: Int) -> Result[String, String] {
+  let content = match data {
+    Some(json) => serde.parse_json(json)?,
+    None => serde.Object([("title", serde.Text(title)), ("body", serde.Text(body))]),
+  }
+  Ok(serde.stringify_json(serde.Object([
+    ("type", serde.Text(kind)),
+    ("timestamp", serde.Text(time.format_millis(time.from_millis(created_at)?, "UTC")?)),
+    ("data", content),
+  ])))
+}
+
+async fn mail(mailer: Mailer, letter: Letter) -> Result[Unit, String] effects { Async, Network } {
+  let message = mail_of(mailer.from, letter.address, letter.title, letter.body, stable_id(letter), letter.created_at)?
+  let _ = await email.send(mailer.server, message)?
+  Ok(())
+}
+
+async fn call(endpoints: Array[Endpoint], letter: Letter) -> Result[Unit, String] effects { Async, Clock, Network } {
+  let to = endpoints.iter().find(fn(e: Endpoint) { e.name == letter.address }).ok_or("no webhook is named " + letter.address)?
+  let body = event_of(letter.kind, letter.title, letter.body, letter.data, letter.created_at)?
+  await post(to, "msg_" + stable_id(letter), (await Clock.now_millis()?) / 1000, body)
+}
+
+impl Courier {
+  /// The host policy holds the credentials of the SMTP server.
+  pub fn with_email(self: Self, server: email.SmtpServer, from: email.Address) -> Self {
+    Courier { mailer: Some(Mailer { server, from }), ..self }
+  }
+
+  /// `secret` is base64 of 24 to 64 random bytes, with or without "whsec_".
+  pub fn with_webhook(self: Self, name: String, url: String, secret: String) -> Result[Self, String] {
+    if self.endpoints.iter().any(fn(e: Endpoint) { e.name == name }) {
+      return Err("the webhook " + name + " is already registered")
+    }
+    Ok(Courier { endpoints: self.endpoints.push(endpoint(name, url, secret)?), ..self })
+  }
+
+  /// Limit the time of one attempt.
+  pub fn timeout(self: Self, ms: Int) -> Self { Courier { timeout_ms: ms, ..self } }
+
+  /// The delay doubles from `base_ms` on every attempt and never exceeds `max_ms`.
+  pub fn backoff(self: Self, base_ms: Int, max_ms: Int) -> Self { Courier { base_ms, max_ms, ..self } }
+
+  fn worker(self: Self, channel: String) -> Result[tehai.Worker, db.DbError] {
+    tehai.worker(self.outbox.queue(channel)?, self.timeout_ms).and_then(fn(w: tehai.Worker) { w.backoff(self.base_ms, self.max_ms) }).map_err(db.Query)
+  }
+
+  async fn transmit(self: Self, job: tehai.Job) -> Result[Unit, String] effects { Async, Clock, Database, Network } {
+    let database = self.outbox.source()
+    let rows: Result[Array[Letter], String] = await Db.query(database, "hikyaku_load", job.id)
+    // Discarded in the meantime, or sent by an attempt that then lost its connection.
+    let Some(letter) = db.optional(db.check(rows).map_err(db.describe)?).map_err(db.describe)? else {
+      return Ok(())
+    }
+    match self.mailer {
+      Some(mailer) if job.queue == "hikyaku-email" => await mail(mailer, letter)?,
+      _ => await call(self.endpoints, letter)?,
+    }
+    (await record(database, letter.id, job)).map_err(db.describe)
+  }
+
+  /// Send everything that is due. Returns the number of attempts made.
+  pub async fn drain(self: Self) -> Result[Int, db.DbError] effects { Async, Clock, Database, Network } {
+    let handler = async fn(job: tehai.Job) -> Result[Unit, String] effects { Async, Clock, Database, Network } { await self.transmit(job) }
+    let mut count = 0
+    if self.mailer.is_some() { count = count + await tehai.drain(self.worker("email")?, handler)? }
+    if !self.endpoints.is_empty() { count = count + await tehai.drain(self.worker("webhook")?, handler)? }
+    Ok(count)
+  }
+
+  /// Send until a permanent database error, looking for new deliveries every
+  /// `idle_ms` (up to 10 seconds unless the policy raises timeout_ms).
+  pub async fn run(self: Self, idle_ms: Int) -> Result[Unit, db.DbError] effects { Async, Clock, Database, Network } {
+    let handler = async fn(job: tehai.Job) -> Result[Unit, String] effects { Async, Clock, Database, Network } { await self.transmit(job) }
+    match (self.mailer.is_some(), !self.endpoints.is_empty()) {
+      (true, true) => (await Task.select(tehai.run(self.worker("email")?, idle_ms, handler), tehai.run(self.worker("webhook")?, idle_ms, handler))).1,
+      (true, false) => await tehai.run(self.worker("email")?, idle_ms, handler),
+      (false, true) => await tehai.run(self.worker("webhook")?, idle_ms, handler),
+      (false, false) => Err(db.Query("expected a mail server or a webhook")),
+    }
+  }
+}
+
+/// Store the time and finish the job together. A worker that lost its lease
+/// changes neither.
+async fn record(database: String, id: Int, job: tehai.Job) -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let at = await now()?
+  let tx = db.check(await Db.begin(database))?
+  errdefer {
+    let _ = await Db.rollback(tx)
+  }
+  let _ = db.check(await Db.execute_in(tx, "hikyaku_sent", (id, at, job.attempt)))?
+  await tehai.finish_in(tx, job)?
+  db.check(await Db.commit(tx))
+}

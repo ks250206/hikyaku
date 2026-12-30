@@ -1,0 +1,52 @@
+import hikyaku
+
+// The published example of Standard Webhooks.
+const SECRET: String = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+const ID: String = "msg_p5jXN8AQM9LWM0D4loKWxJek"
+const BODY: String = "{\"test\": 2432232314}"
+const SIGNATURE: String = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+fn headers(signature: String) -> Array[(String, String)] {
+  [("Webhook-Id", ID), ("webhook-timestamp", "1614265330"), ("webhook-signature", signature)]
+}
+
+@test fn signature_matches_the_published_example() {
+  assert hikyaku.sign(SECRET, ID, 1614265330, BODY) == Ok(SIGNATURE)
+}
+
+@test fn receiver_accepts_any_matching_signature() {
+  let now = 1614265330000
+  assert hikyaku.verify(SECRET, headers(SIGNATURE), BODY, now) == Ok(true)
+  assert hikyaku.verify(SECRET, headers("v1,AAAA v1a,xx " + SIGNATURE), BODY, now) == Ok(true)
+  assert hikyaku.verify(SECRET, headers(SIGNATURE), BODY + " ", now) == Ok(false)
+  assert hikyaku.verify(SECRET, headers("v2," + SIGNATURE), BODY, now) == Ok(false)
+  assert hikyaku.verify(SECRET, [], BODY, now) == Ok(false)
+}
+
+@test fn receiver_refuses_old_and_future_requests() {
+  let now = 1614265330000
+  assert hikyaku.verify(SECRET, headers(SIGNATURE), BODY, now + 300000) == Ok(true)
+  assert hikyaku.verify(SECRET, headers(SIGNATURE), BODY, now + 301000) == Ok(false)
+  assert hikyaku.verify(SECRET, headers(SIGNATURE), BODY, now - 301000) == Ok(false)
+}
+
+@test fn weak_secrets_and_unusable_urls_are_refused() {
+  assert hikyaku.sign("whsec_c2hvcnQ=", ID, 1, BODY).is_err()
+  assert hikyaku.sign("not base64!", ID, 1, BODY).is_err()
+  let courier = hikyaku.courier(hikyaku.outbox("app").unwrap())
+  assert courier.with_webhook("a", "ftp://example.com/", SECRET).is_err()
+  assert courier.with_webhook("a", "https://user:pass@example.com/", SECRET).is_err()
+  let one = courier.with_webhook("a", "https://example.com/hook?team=1", SECRET).unwrap()
+  assert one.with_webhook("a", "https://example.com/", SECRET).is_err()
+}
+
+@test fn statements_differ_only_in_markers_and_locking() {
+  let lite = hikyaku.sqlite_statements()
+  let pg = hikyaku.postgres_statements()
+  assert lite.len() == pg.len()
+  for i in 0..<lite.len() {
+    assert lite[i].0 == pg[i].0
+    assert lite[i].1 == pg[i].1.replace("$", "?").replace(" FOR UPDATE SKIP LOCKED", "")
+    assert !lite[i].1.contains("@")
+  }
+}
