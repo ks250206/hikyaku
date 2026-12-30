@@ -1,0 +1,67 @@
+import std.email
+import std.serde
+
+pub enum Destination {
+  /// The id of a user of the app.
+  Inbox(String),
+  /// A plain address such as "hana@example.com".
+  Email(String),
+  /// The name of an endpoint registered with Courier.with_webhook.
+  Webhook(String),
+}
+
+pub struct Notice {
+  kind: String,
+  title: String,
+  body: String,
+  topic: String,
+  data: Option[String],
+}
+
+/// `kind` tells programs what happened, such as "booking.approved". The title
+/// is the subject of the mail.
+pub fn notice(kind: String, title: String, body: String) -> Notice {
+  Notice { kind, title, body, topic: "", data: None }
+}
+
+fn plain(text: String) -> Bool { !text.trim().is_empty() && !text.chars().any(fn(c: Char) { c < ' ' || c == '\u{7f}' }) }
+
+impl Notice {
+  /// What the notice is about, such as "booking-12". Outbox.history_about finds it.
+  pub fn about(self: Self, key: String) -> Self { Notice { topic: key, ..self } }
+
+  /// JSON for programs. Webhooks send it as `data`.
+  pub fn with_data(self: Self, json: String) -> Self { Notice { data: Some(json), ..self } }
+
+  /// Refuse now what could never be sent later.
+  pub fn check(self: Self) -> Result[Unit, String] {
+    if !plain(self.kind) || !plain(self.title) {
+      return Err("expected a kind and a title without control characters")
+    }
+    if let Some(json) = self.data {
+      let _ = serde.parse_json(json).map_err(fn(_: String) { "expected JSON data" })?
+    }
+    Ok(())
+  }
+
+  pub fn fields(self: Self) -> (String, String, String, String, Option[String]) {
+    (self.kind, self.topic, self.title, self.body, self.data)
+  }
+}
+
+/// The channel and the address as they are stored.
+pub fn place(to: Destination) -> Result[(String, String), String] {
+  match to {
+    Inbox(user) => if plain(user) { Ok(("inbox", user)) } else { Err("expected a user id") },
+    Email(address) => Ok(("email", email.validate_address(address)?.email())),
+    Webhook(name) => if plain(name) { Ok(("webhook", name)) } else { Err("expected the name of a webhook") },
+  }
+}
+
+pub fn destination(channel: String, address: String) -> Destination {
+  match channel {
+    "inbox" => Inbox(address),
+    "email" => Email(address),
+    _ => Webhook(address),
+  }
+}

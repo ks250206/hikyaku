@@ -1,0 +1,216 @@
+import std.db
+import notice.{Notice, Destination, place, destination}
+import tehai
+
+const LAST: Int = 9223372036854775807
+
+/// The notices in a database granted by the host policy.
+pub struct Outbox {
+  database: String,
+  max_attempts: Int,
+}
+
+/// Each delivery is tried up to 12 times.
+pub fn outbox(database: String) -> Result[Outbox, String] {
+  if database.trim().is_empty() {
+    return Err("expected a database")
+  }
+  Ok(Outbox { database, max_attempts: 12 })
+}
+
+pub enum State { Waiting, Sent, Failed }
+
+pub struct Delivery {
+  pub id: Int,
+  pub to: Destination,
+  pub kind: String,
+  pub about: String,
+  pub title: String,
+  pub state: State,
+  pub attempts: Int,
+  pub last_error: Option[String],
+  /// Unix milliseconds.
+  pub created_at: Int,
+  pub sent_at: Option[Int],
+}
+
+pub struct InboxItem {
+  pub id: Int,
+  pub kind: String,
+  pub about: String,
+  pub title: String,
+  pub body: String,
+  pub data: Option[String],
+  pub created_at: Int,
+  pub read_at: Option[Int],
+}
+
+struct Row {
+  id: Int,
+  channel: String,
+  address: String,
+  kind: String,
+  about: String,
+  title: String,
+  state: String,
+  attempts: Int,
+  last_error: Option[String],
+  created_at: Int,
+  sent_at: Option[Int],
+}
+
+struct Id { id: Int }
+struct Total { items: Int }
+struct JobOf { job_id: Int, channel: String }
+
+fn delivery(row: Row) -> Delivery {
+  let Row { id, channel, address, kind, about, title, state, attempts, last_error, created_at, sent_at } = row
+  let state = match state {
+    "sent" => Sent,
+    "waiting" => Waiting,
+    _ => Failed,
+  }
+  Delivery { id, to: destination(channel, address), kind, about, title, state, attempts, last_error, created_at, sent_at }
+}
+
+pub async fn now() -> Result[Int, db.DbError] effects { Async, Clock } {
+  (await Clock.now_millis()).map_err(db.classify)
+}
+
+fn page(limit: Int) -> Result[Int, db.DbError] {
+  if limit < 1 || limit > 1000 { Err(db.Query("expected a limit of 1 to 1000")) } else { Ok(limit) }
+}
+
+impl Outbox {
+  pub fn attempts(self: Self, max: Int) -> Result[Self, String] {
+    if max < 1 || max > 1000 {
+      return Err("expected 1 to 1000 attempts")
+    }
+    Ok(Outbox { max_attempts: max, ..self })
+  }
+
+  pub fn source(self: Self) -> String { self.database }
+
+  /// Mails and webhooks wait in separate queues, so a slow one does not hold
+  /// back the other.
+  pub fn queue(self: Self, channel: String) -> Result[tehai.Queue, db.DbError] {
+    tehai.queue(self.database, "hikyaku-" + channel).map_err(db.Query)
+  }
+
+  /// The notice appears and is sent only if the caller commits, together with
+  /// its other changes. Returns the delivery ids in the order of `to`.
+  pub async fn send_in(self: Self, tx: DbTransaction, notice: Notice, to: Array[Destination]) -> Result[Array[Int], db.DbError] effects { Async, Clock, Database } {
+    notice.check().map_err(db.Query)?
+    let mut places: Array[(String, String)] = []
+    for one in to { places = places.push(place(one).map_err(db.Query)?) }
+    let at = await now()?
+    let (kind, about, title, body, data) = notice.fields()
+    let mut ids: Array[Int] = []
+    for (channel, address) in places {
+      let mut job: Option[Int] = None
+      let mut sent: Option[Int] = Some(at)
+      if channel != "inbox" {
+        let queue = self.queue(channel)?
+        job = await queue.push_in(tx, tehai.job("").attempts(self.max_attempts))?
+        sent = None
+      }
+      let rows: Result[Array[Id], String] = await Db.query_in(tx, "hikyaku_add", (job, channel, address, kind, about, title, body, data, at, sent))
+      ids = ids.push(db.single(db.check(rows)?)?.id)
+    }
+    Ok(ids)
+  }
+
+  /// send_in with a transaction of its own.
+  pub async fn send(self: Self, notice: Notice, to: Array[Destination]) -> Result[Array[Int], db.DbError] effects { Async, Clock, Database } {
+    let tx = db.check(await Db.begin(self.database))?
+    errdefer {
+      let _ = await Db.rollback(tx)
+    }
+    let ids = await self.send_in(tx, notice, to)?
+    db.check(await Db.commit(tx))?
+    Ok(ids)
+  }
+
+  /// The newest deliveries first. Pass the last id of a page as `before` to continue.
+  pub async fn history(self: Self, before: Option[Int], limit: Int) -> Result[Array[Delivery], db.DbError] effects { Async, Database } {
+    let rows: Result[Array[Row], String] = await Db.query(self.database, "hikyaku_history", (before.unwrap_or(LAST), page(limit)?))
+    Ok(db.check(rows)?.iter().map(delivery).collect())
+  }
+
+  pub async fn history_about(self: Self, key: String, before: Option[Int], limit: Int) -> Result[Array[Delivery], db.DbError] effects { Async, Database } {
+    let rows: Result[Array[Row], String] = await Db.query(self.database, "hikyaku_history_about", (before.unwrap_or(LAST), page(limit)?, key))
+    Ok(db.check(rows)?.iter().map(delivery).collect())
+  }
+
+  /// Deliveries that used up their attempts.
+  pub async fn failures(self: Self, before: Option[Int], limit: Int) -> Result[Array[Delivery], db.DbError] effects { Async, Database } {
+    let rows: Result[Array[Row], String] = await Db.query(self.database, "hikyaku_failures", (before.unwrap_or(LAST), page(limit)?))
+    Ok(db.check(rows)?.iter().map(delivery).collect())
+  }
+
+  async fn job_of(self: Self, id: Int) -> Result[Option[JobOf], db.DbError] effects { Async, Database } {
+    let rows: Result[Array[JobOf], String] = await Db.query(self.database, "hikyaku_job", id)
+    db.optional(db.check(rows)?)
+  }
+
+  /// Start a failed delivery over. False when it is not a failed one.
+  pub async fn retry(self: Self, id: Int) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let Some(found) = await self.job_of(id)? else {
+      return Ok(false)
+    }
+    let queue = self.queue(found.channel)?
+    await queue.retry(found.job_id)
+  }
+
+  /// Delete a failed delivery with its job.
+  pub async fn discard(self: Self, id: Int) -> Result[Bool, db.DbError] effects { Async, Database } {
+    let Some(found) = await self.job_of(id)? else {
+      return Ok(false)
+    }
+    if db.check(await Db.execute(self.database, "hikyaku_discard", id))? == 0 {
+      return Ok(false)
+    }
+    let queue = self.queue(found.channel)?
+    let _ = await queue.discard(found.job_id)?
+    Ok(true)
+  }
+
+  /// Delete what was sent more than `age_ms` ago. Unread inbox items and failed
+  /// deliveries stay. Returns the number of deliveries removed.
+  pub async fn purge(self: Self, age_ms: Int) -> Result[Int, db.DbError] effects { Async, Clock, Database } {
+    if age_ms < 0 {
+      return Err(db.Query("expected a non-negative age"))
+    }
+    let at = await now()?
+    let count = db.check(await Db.execute(self.database, "hikyaku_purge", at - age_ms))?
+    for channel in ["email", "webhook"] {
+      let queue = self.queue(channel)?
+      let _ = await queue.purge(age_ms)?
+    }
+    Ok(count)
+  }
+
+  /// The newest items of a user first.
+  pub async fn inbox(self: Self, user: String, before: Option[Int], limit: Int) -> Result[Array[InboxItem], db.DbError] effects { Async, Database } {
+    let rows: Result[Array[InboxItem], String] = await Db.query(self.database, "hikyaku_inbox", (user, before.unwrap_or(LAST), page(limit)?))
+    db.check(rows)
+  }
+
+  pub async fn unread(self: Self, user: String) -> Result[Int, db.DbError] effects { Async, Database } {
+    let rows: Result[Array[Total], String] = await Db.query(self.database, "hikyaku_unread", user)
+    Ok(db.single(db.check(rows)?)?.items)
+  }
+
+  /// Mark one item as read. False when the user has no such item.
+  pub async fn read(self: Self, user: String, id: Int) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    Ok(db.check(await Db.execute(self.database, "hikyaku_read", (user, id, at)))? == 1)
+  }
+
+  /// Mark everything up to the newest item on the screen as read. What arrived
+  /// after it stays unread. Returns the number of items changed.
+  pub async fn read_through(self: Self, user: String, id: Int) -> Result[Int, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    db.check(await Db.execute(self.database, "hikyaku_read_through", (user, id, at)))
+  }
+}

@@ -1,0 +1,96 @@
+// Behaviour checks against a real database that need no receiver.
+import std.db
+import hikyaku
+
+fn text(err: db.DbError) -> String { db.describe(err) }
+
+fn hello(title: String) -> hikyaku.Notice { hikyaku.notice("hello", title, "本文") }
+
+async fn transactions(outbox: hikyaku.Outbox) -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let to = [hikyaku.Destination.Inbox("ann"), hikyaku.Destination.Email("ann@example.com")]
+  let tx = db.check(await Db.begin("app"))?
+  assert (await outbox.send_in(tx, hello("取り消し"), to)?).len() == 2
+  db.check(await Db.rollback(tx))?
+  assert (await outbox.history(None, 10)?).is_empty()
+  let ids = await outbox.send(hello("保存").about("a-1"), to)?
+  let items = await outbox.history_about("a-1", None, 10)?
+  assert items.len() == 2 && items[0].id == ids[1] && items[1].id == ids[0]
+  assert match items[0].state { hikyaku.State.Waiting => items[0].attempts == 0 && items[0].sent_at.is_none(), _ => false }
+  assert match items[1].state { hikyaku.State.Sent => items[1].sent_at.is_some(), _ => false }
+  assert match items[0].to { hikyaku.Destination.Email(address) => address == "ann@example.com", _ => false }
+  // One bad destination leaves nothing behind.
+  assert (await outbox.send(hello("x").about("a-2"), [hikyaku.Destination.Inbox("ann"), hikyaku.Destination.Email("ann")])).is_err()
+  assert (await outbox.send(hello("改行\nあり"), to)).is_err()
+  assert (await outbox.send(hello("x").with_data("{"), to)).is_err()
+  assert (await outbox.history_about("a-2", None, 10)?).is_empty()
+  // A waiting delivery can be neither retried nor discarded.
+  assert !(await outbox.retry(ids[1])?) && !(await outbox.discard(ids[1])?)
+  assert (await outbox.failures(None, 10)?).is_empty()
+  Ok(())
+}
+
+async fn inboxes(outbox: hikyaku.Outbox) -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let mut ids: Array[Int] = []
+  for n in 1..=4 {
+    ids = ids.push((await outbox.send(hello(n.to_string()).with_data("[" + n.to_string() + "]"), [hikyaku.Destination.Inbox("bob")])?)[0])
+  }
+  let _ = await outbox.send(hello("other"), [hikyaku.Destination.Inbox("cid")])?
+  let first = await outbox.inbox("bob", None, 3)?
+  assert first.iter().map(fn(i: hikyaku.InboxItem) { i.title }).collect() == ["4", "3", "2"]
+  assert first[0].body == "本文" && first[0].data == Some("[4]") && first[0].read_at.is_none()
+  let rest = await outbox.inbox("bob", Some(first[2].id), 3)?
+  assert rest.len() == 1 && rest[0].title == "1"
+  assert await outbox.unread("bob")? == 4
+  // Another user cannot touch the item.
+  assert !(await outbox.read("cid", ids[0])?)
+  assert await outbox.read("bob", ids[0])?
+  let read_at = (await outbox.inbox("bob", Some(ids[1]), 1)?)[0].read_at
+  assert read_at.is_some()
+  let _ = await Task.sleep(5)
+  assert await outbox.read("bob", ids[0])?
+  assert (await outbox.inbox("bob", Some(ids[1]), 1)?)[0].read_at == read_at
+  assert await outbox.read_through("bob", ids[2])? == 2
+  assert await outbox.unread("bob")? == 1 && await outbox.unread("cid")? == 1
+  assert (await outbox.inbox("bob", None, 0)).is_err()
+  // Unread items and waiting deliveries stay.
+  let _ = await Task.sleep(5)
+  assert await outbox.purge(60000)? == 0
+  assert await outbox.purge(0)? == 3
+  assert (await outbox.inbox("bob", None, 10)?).len() == 1 && await outbox.unread("ann")? == 1
+  Ok(())
+}
+
+async fn failures(all: hikyaku.Outbox) -> Result[Unit, db.DbError] effects { Async, Clock, Database, Network } {
+  let outbox = all.attempts(1).unwrap()
+  // The host policy permits no connection to this port.
+  let courier = hikyaku.courier(outbox).with_webhook("closed", "http://127.0.0.1:9/", "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()
+  let ids = await outbox.send(hello("x"), [hikyaku.Destination.Webhook("closed"), hikyaku.Destination.Webhook("unknown")])?
+  assert await courier.drain()? == 2
+  let failed = await outbox.failures(None, 10)?
+  assert failed.iter().map(fn(d: hikyaku.Delivery) { d.id }).collect() == [ids[1], ids[0]]
+  assert failed[0].last_error == Some("no webhook is named unknown") && failed[1].last_error.is_some()
+  assert (await outbox.failures(Some(ids[1]), 10)?).len() == 1
+  let _ = await Task.sleep(5)
+  assert await outbox.purge(0)? == 0
+  assert await outbox.retry(ids[0])? && !(await outbox.retry(ids[0])?)
+  assert !(await outbox.discard(ids[0])?) && await outbox.discard(ids[1])? && !(await outbox.discard(ids[1])?)
+  assert await courier.drain()? == 1
+  assert await outbox.discard(ids[0])?
+  assert (await outbox.failures(None, 10)?).is_empty()
+  // Nothing is left for the queue, and the mail for ann still waits.
+  assert await courier.drain()? == 0
+  assert (await outbox.history_about("a-1", None, 1)?)[0].attempts == 0
+  Ok(())
+}
+
+pub async fn verify() -> Result[Unit, String] effects { Async, Clock, Console, Database, Network } {
+  let outbox = hikyaku.outbox("app")?
+  (await transactions(outbox)).map_err(text)?
+  println("transactions and history OK")
+  (await inboxes(outbox)).map_err(text)?
+  println("inbox OK")
+  (await failures(outbox)).map_err(text)?
+  println("failures OK")
+  assert match await hikyaku.courier(outbox).run(100) { Err(_) => true, _ => false }
+  Ok(())
+}

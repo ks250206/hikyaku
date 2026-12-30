@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "abiVersion": 4,
+  "packages": [
+    {
+      "name": "hikyaku",
+      "version": "0.1.0",
+      "source": "root",
+      "sha256": "9daed9693674b0b261f54d97a7f41f317f6be700e3fcf4f20cc7d6ffb548923d",
+      "license": "MIT",
+      "effects": [],
+      "dependencies": {
+        "tehai": 1
+      }
+    },
+    {
+      "name": "tehai",
+      "version": "0.1.0",
+      "source": "git",
+      "sha256": "e027023717b2f6e059a25b8a426946ac9485fa4366d669040b774f41bd5dc837",
+      "git": "https://github.com/ks250206/tehai",
+      "rev": "62e5581ca8ff4ea906b1b22e1a765ef6aa1ee8a0",
+      "license": "MIT",
+      "effects": [
+        "Async",
+        "Clock",
+        "Database"
+      ],
+      "dependencies": {}
+    }
+  ]
+}

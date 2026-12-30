@@ -1,0 +1,58 @@
+import tehai
+
+// All SQL lives here. A delivery stores no waiting or failed state of its own:
+// both come from its job, so the two tables cannot disagree.
+
+fn schema(id: String) -> String {
+  "CREATE TABLE hikyaku_deliveries(\n" +
+    "  id " + id + ",\n" +
+    "  job_id BIGINT UNIQUE,\n" +
+    "  channel TEXT NOT NULL CHECK (channel IN ('inbox', 'email', 'webhook')),\n" +
+    "  address TEXT NOT NULL,\n" +
+    "  kind TEXT NOT NULL,\n" +
+    "  about TEXT NOT NULL,\n" +
+    "  title TEXT NOT NULL,\n" +
+    "  body TEXT NOT NULL,\n" +
+    "  data TEXT,\n" +
+    "  attempts BIGINT NOT NULL,\n" +
+    "  created_at BIGINT NOT NULL,\n" +
+    "  sent_at BIGINT,\n" +
+    "  read_at BIGINT\n" +
+    ");\n" +
+    "CREATE INDEX hikyaku_about ON hikyaku_deliveries(about, id);\n" +
+    "CREATE INDEX hikyaku_inbox ON hikyaku_deliveries(address, id) WHERE channel = 'inbox';\n" +
+    "CREATE INDEX hikyaku_unread ON hikyaku_deliveries(address, id) WHERE channel = 'inbox' AND read_at IS NULL;\n" +
+    "CREATE INDEX hikyaku_unsent ON hikyaku_deliveries(id) WHERE sent_at IS NULL;"
+}
+
+/// DDL for the deliveries and the tehai jobs. Apply it with your migration tool.
+/// An app that already has the tehai table needs only the part after it.
+pub fn sqlite_schema() -> String { tehai.sqlite_schema() + "\n" + schema("INTEGER PRIMARY KEY AUTOINCREMENT") }
+pub fn postgres_schema() -> String { tehai.postgres_schema() + "\n" + schema("BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY") }
+
+fn statements(mark: String) -> Array[(String, String)] {
+  let numbered = fn(sql: String) { sql.replace("@", mark) }
+  let listed = "SELECT d.id, d.channel, d.address, d.kind, d.about, d.title, CASE WHEN d.sent_at IS NOT NULL THEN 'sent' WHEN j.state IN ('ready', 'running') THEN 'waiting' ELSE 'failed' END AS state, COALESCE(j.attempt, d.attempts) AS attempts, j.last_error, d.created_at, d.sent_at FROM hikyaku_deliveries d LEFT JOIN tehai_jobs j ON j.id = d.job_id WHERE d.id < @1"
+  let newest = " ORDER BY d.id DESC LIMIT @2"
+  let idle = "NOT EXISTS (SELECT 1 FROM tehai_jobs j WHERE j.id = hikyaku_deliveries.job_id AND j.state IN ('ready', 'running'))"
+  [
+    ("hikyaku_add", numbered("INSERT INTO hikyaku_deliveries(job_id, channel, address, kind, about, title, body, data, attempts, created_at, sent_at) VALUES (@1, @2, @3, @4, @5, @6, @7, @8, 0, @9, @10) RETURNING id")),
+    ("hikyaku_load", numbered("SELECT id, address, kind, title, body, data, created_at FROM hikyaku_deliveries WHERE job_id = @1 AND sent_at IS NULL")),
+    ("hikyaku_sent", numbered("UPDATE hikyaku_deliveries SET sent_at = @2, attempts = @3 WHERE id = @1")),
+    ("hikyaku_history", numbered(listed + newest)),
+    ("hikyaku_history_about", numbered(listed + " AND d.about = @3" + newest)),
+    ("hikyaku_failures", numbered(listed + " AND d.sent_at IS NULL AND (j.id IS NULL OR j.state NOT IN ('ready', 'running'))" + newest)),
+    ("hikyaku_job", numbered("SELECT job_id, channel FROM hikyaku_deliveries WHERE id = @1 AND sent_at IS NULL")),
+    ("hikyaku_discard", numbered("DELETE FROM hikyaku_deliveries WHERE id = @1 AND sent_at IS NULL AND " + idle)),
+    ("hikyaku_inbox", numbered("SELECT id, kind, about, title, body, data, created_at, read_at FROM hikyaku_deliveries WHERE channel = 'inbox' AND address = @1 AND id < @2 ORDER BY id DESC LIMIT @3")),
+    ("hikyaku_unread", numbered("SELECT count(*) AS items FROM hikyaku_deliveries WHERE channel = 'inbox' AND address = @1 AND read_at IS NULL")),
+    ("hikyaku_read", numbered("UPDATE hikyaku_deliveries SET read_at = COALESCE(read_at, @3) WHERE channel = 'inbox' AND address = @1 AND id = @2")),
+    ("hikyaku_read_through", numbered("UPDATE hikyaku_deliveries SET read_at = @3 WHERE channel = 'inbox' AND address = @1 AND id <= @2 AND read_at IS NULL")),
+    ("hikyaku_purge", numbered("DELETE FROM hikyaku_deliveries WHERE sent_at < @1 AND (channel <> 'inbox' OR read_at < @1)")),
+  ]
+}
+
+/// Named statements to add to the `statements` of the database policy. They
+/// include those of tehai.
+pub fn sqlite_statements() -> Array[(String, String)] { tehai.sqlite_statements().concat(statements("?")) }
+pub fn postgres_statements() -> Array[(String, String)] { tehai.postgres_statements().concat(statements("$")) }

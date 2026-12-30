@@ -1,0 +1,89 @@
+// A help desk. Answering a ticket notifies the person who asked by inbox and
+// mail, and other systems by webhook.
+import std.db
+import std.email
+import scenarios
+import setup
+import hikyaku
+
+struct Ticket { id: Int, asker: String, mail: String }
+
+/// Close the ticket and leave the notices in the same transaction.
+async fn answer(outbox: hikyaku.Outbox, id: Int, text: String) -> Result[Array[Int], db.DbError] effects { Async, Clock, Database } {
+  let tx = db.check(await Db.begin("app"))?
+  errdefer {
+    let _ = await Db.rollback(tx)
+  }
+  let rows: Result[Array[Ticket], String] = await Db.query_in(tx, "ticket_answer", (id, text))
+  let ticket = db.single(db.check(rows)?)?
+  let notice = hikyaku.notice("ticket.answered", "お問い合わせに回答しました", text)
+    .about("ticket-" + id.to_string())
+    .with_data(Json.encode(ticket).map_err(db.classify)?)
+  let ids = await outbox.send_in(tx, notice, [
+    hikyaku.Destination.Inbox(ticket.asker),
+    hikyaku.Destination.Email(ticket.mail),
+    hikyaku.Destination.Webhook("chat"),
+  ])?
+  db.check(await Db.commit(tx))?
+  Ok(ids)
+}
+
+async fn env(name: String) -> Result[String, String] effects { Async, Environment } {
+  await Env.get(name)?.ok_or("set " + name)
+}
+
+async fn courier(outbox: hikyaku.Outbox) -> Result[hikyaku.Courier, String] effects { Async, Environment } {
+  let server = email.smtp_server("localhost", await env("DESK_SMTP_ADDRESS")?)
+  let from = email.address("サポート窓口", "desk@example.com")?
+  // Short waits, to see the retries. Leave them out in a real app.
+  hikyaku.courier(outbox).backoff(200, 1000).with_email(server, from)
+    .with_webhook("chat", await env("DESK_WEBHOOK_URL")?, await env("DESK_WEBHOOK_SECRET")?)
+}
+
+fn show(item: hikyaku.Delivery) -> String {
+  let channel = match item.to {
+    hikyaku.Destination.Inbox(_) => "inbox",
+    hikyaku.Destination.Email(_) => "email",
+    hikyaku.Destination.Webhook(_) => "webhook",
+  }
+  let state = match item.state {
+    hikyaku.State.Waiting => "waiting",
+    hikyaku.State.Sent => "sent",
+    hikyaku.State.Failed => "failed",
+  }
+  [item.id.to_string(), item.about, channel, state, item.attempts.to_string(), item.last_error.unwrap_or("-")].join("\t")
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Database, Environment, Network } {
+  let args = await Cli.args()?
+  let number = args.get(1).unwrap_or("").to_int()
+  let outbox = hikyaku.outbox("app")?.attempts(3)?
+  match args.get(0).unwrap_or("") {
+    "setup" => println(setup.files(args.get(1) == Some("postgres"))),
+    "verify" => await scenarios.verify()?,
+    "answer" => println((await answer(outbox, number.ok_or("expected a ticket")?, args.get(2).unwrap_or("回答です。"))).map_err(db.describe)?),
+    // Keep sending for the given time.
+    "run" => {
+      let sender = await courier(outbox)?
+      match await Task.timeout(number.ok_or("expected milliseconds")?, sender.run(100)) {
+        Ok(result) => result.map_err(db.describe)?,
+        Err(_) => println("stopped"),
+      }
+    },
+    // Send what is due now and stop, as a scheduled task would.
+    "drain" => {
+      let sender = await courier(outbox)?
+      println((await sender.drain()).map_err(db.describe)?)
+    },
+    "history" => {
+      for item in (await outbox.history(None, 100)).map_err(db.describe)? { println(show(item)) }
+    },
+    "retry" => {
+      for item in (await outbox.failures(None, 100)).map_err(db.describe)? {
+        println((item.id, (await outbox.retry(item.id)).map_err(db.describe)?))
+      }
+    },
+    _ => return Err("expected setup, verify, answer, run, drain, history or retry"),
+  }
+  Ok(())
+}

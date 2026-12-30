@@ -1,0 +1,28 @@
+import std.serde
+import hikyaku
+
+/// The host policy for the database on the first line, then the schema.
+pub fn files(postgres: Bool) -> String {
+  let mark = if postgres { "$" } else { "?" }
+  let mut statements = if postgres { hikyaku.postgres_statements() } else { hikyaku.sqlite_statements() }
+  statements = statements.push(("ticket_answer", "UPDATE tickets SET answer = " + mark + "2 WHERE id = " + mark + "1 RETURNING id, asker, mail"))
+  let mut entries: Array[(String, serde.Value)] = []
+  for (name, sql) in statements { entries = entries.push((name, serde.Text(sql))) }
+  let target = if postgres {
+    [
+      ("driver", serde.Text("postgres")),
+      ("address", serde.Text("127.0.0.1:5432")),
+      ("user", serde.Text("hikyaku")),
+      ("database", serde.Text("hikyaku")),
+      ("password_env", serde.Text("HIKYAKU_PG_PASSWORD")),
+    ]
+  } else {
+    [("driver", serde.Text("sqlite")), ("path", serde.Text("app.sqlite3")), ("read_only", serde.Bool(false))]
+  }
+  let grant = serde.Object(target.push(("statements", serde.Object(entries))))
+  let policy = serde.stringify_json(serde.Object([("databases", serde.Object([("app", grant)]))]))
+  let schema = if postgres { hikyaku.postgres_schema() } else { hikyaku.sqlite_schema() }
+  policy + "\n" + schema +
+    "\nCREATE TABLE tickets(id BIGINT NOT NULL PRIMARY KEY, asker TEXT NOT NULL, mail TEXT NOT NULL, answer TEXT);" +
+    "\nINSERT INTO tickets(id, asker, mail) VALUES (1, 'hana', 'hana@example.com'), (2, 'naoto', 'naoto@example.com'), (3, 'mei', 'mei@example.com');"
+}
