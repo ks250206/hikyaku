@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <!-- Stylized messenger wings on the left -->
+  <path d="M2 10.5H12.5L9.5 14.5H2V10.5Z" fill="#f5a982" />
+  <path d="M4.5 16.5H12.5L10 20.5H4.5V16.5Z" fill="#dd6c38" />
+  <path d="M7.5 22.5H12.5L10.8 26H7.5V22.5Z" fill="#b84414" />
+  <!-- Geometric envelope / sealed dispatch -->
+  <rect x="13" y="8" width="21" height="20" rx="3" fill="#b84414" />
+  <path d="M15.2 10.6L23.5 17.6L31.8 10.6" stroke="#fdfbfa" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M15.2 25.4L20.4 20.2M31.8 25.4L26.6 20.2" stroke="#f5a982" stroke-width="1.8" stroke-linecap="round" />
+  <!-- Accent dispatch dot -->
+  <circle cx="23.5" cy="17.6" r="2.1" fill="#dd6c38" stroke="#fdfbfa" stroke-width="1.1" />
+</svg>
