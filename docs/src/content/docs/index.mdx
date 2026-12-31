@@ -1,0 +1,64 @@
+---
+title: Hikyaku 公式ガイド
+description: アプリ内通知・メール・署名付き Webhook を一括配信し履歴と既読を保存する Shiki 用通知ライブラリ Hikyaku（飛脚）の公式ガイド
+template: splash
+hero:
+  title: 'Hikyaku <span>飛脚</span>'
+  tagline: Shiki Edition 2026 向けのマルチチャネル通知ライブラリです。1つのお知らせを業務データの更新と同じトランザクションで登録し、アプリ内通知・SMTP メール・Standard Webhooks 署名付き Webhook へ確実に配信します。配信履歴と既読状態は SQLite または PostgreSQL に保存されます。
+  image:
+    html: '<img src="./hero.svg" alt="Hikyaku の通知配信構成図" />'
+  actions:
+    - text: はじめる
+      link: ./guide/start/
+      icon: right-arrow
+    - text: API リファレンス
+      link: ./reference/api/
+      variant: secondary
+---
+
+## 業務データの更新と同時に 3 経路へ通知を登録する
+
+問い合わせの回答保存と、アプリ内通知・メール・Webhook への配信予約を 1 つのトランザクションにまとめられます。送信待ちのキュー管理には [Tehai](https://ks250206.github.io/tehai/) を使い、失敗時は間隔を延ばしながら自動再試行します。
+
+```shiki
+import std.db
+import std.email
+import hikyaku
+
+// 業務データの更新と同じトランザクションでお知らせを登録する
+let outbox = hikyaku.outbox("app")?
+let notice = hikyaku.notice("ticket.answered", "お問い合わせに回答しました", text)
+  .about("ticket-12")
+
+let tx = db.check(await Db.begin("app"))?
+let _ = db.check(await Db.execute_in(tx, "ticket_answer", (12, text)))?
+let ids = await outbox.send_in(tx, notice, [
+  hikyaku.Destination.Inbox("hana"),
+  hikyaku.Destination.Email("hana@example.com"),
+  hikyaku.Destination.Webhook("chat"),
+])?
+db.check(await Db.commit(tx))?
+
+// メールと署名付き Webhook を並行して送信する
+let server = email.smtp_server("smtp.example.com", "192.0.2.25:587")
+let from = email.address("サポート窓口", "desk@example.com")?
+let courier = hikyaku.courier(outbox)
+  .with_email(server, from)
+  .with_webhook("chat", "https://chat.example.com/hooks/desk", secret)?
+(await courier.run(1000)).map_err(db.describe)?
+```
+
+## 目的から探す
+
+- [導入と最小構成](./guide/start/)：`shiki.toml` への追加と `tehai` 依存、スキーマ・名前付き SQL の組み込み、最初の通知送信とサンプル実行
+- [通知チャネルと既読管理](./guide/channels/)：アプリ内通知・SMTP メール・Webhook の 3 経路、`Notice` の作成と検証、`inbox` / `unread` / `read` / `read_through` による既読管理、`Courier` の実行モデル
+- [Webhook の署名と検証](./guide/webhooks/)：Standard Webhooks v1（HMAC-SHA256）の署名仕様、ペイロード形式、タイムスタンプ検証、`verify` を使った受信側の実装例とセキュリティ注意点
+- [アウトボックス・配信履歴と DB 運用](./guide/outbox-and-db/)：`hikyaku_deliveries` と `tehai_jobs` の設計、配信履歴・失敗管理・`purge`、SQLite / PostgreSQL スキーマ、ポリシー設定とテスト実行
+- [API リファレンス](./reference/api/)：`hikyaku` が公開するすべての型・関数・メソッドの完全な仕様
+
+## 関連するガイド
+
+- [Tehai（手配）](https://ks250206.github.io/tehai/)：Hikyaku が内部の送信キューと再試行・リース管理に利用する永続ジョブキューライブラリ。HTML メールや添付ファイルなど独自配信を組む場合にも直接利用できます。
+- [Shazo（写像）](https://ks250206.github.io/shazo/)：SQLite / PostgreSQL のスキーマ定義からレコード型と `std.db` 用名前付き SQL を生成するマッピング・マイグレーションライブラリ。
+- [Michi（道）](https://ks250206.github.io/michi/)：Shiki 向けの HTTP ルーター。アプリ内通知の一覧・既読 API や Webhook 受信エンドポイントの実装、および `Task.select` で `Courier.run` と同一プロセスに並べる構成に活用できます。
+- [Shiki 言語ガイド](https://ks250206.github.io/shiki-lang/)：Shiki の文法、エフェクトシステム（`Async` / `Clock` / `Database` / `Network`）、ホストポリシーの基礎を学べます。
