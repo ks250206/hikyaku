@@ -22,7 +22,7 @@
 
 ## サンプルを試す
 
-[Shiki CLI 0.14.1](https://github.com/ks250206/shiki-lang/releases/tag/v0.14.1)、Bash、`sqlite3` CLI、OpenSSL、Python 3 を使います。
+[Shiki CLI 0.15.2](https://github.com/ks250206/shiki-lang/releases/tag/v0.15.2)、Bash、`sqlite3` CLI、OpenSSL、Python 3 を使います。
 
 ```sh
 git clone https://github.com/ks250206/hikyaku.git
@@ -160,7 +160,7 @@ DB のほかに、時計と接続先の許可が必要です。SMTP の資格情
 }
 ```
 
-- **Shiki 0.14.1 のポリシーは、ホスト名だけでは外部への接続を許可できません。** IP アドレスが変わるサービスへ送るには、固定の IP アドレスを持つ中継サーバーが必要です（[shiki-lang #1127](https://github.com/ks250206/shiki-lang/issues/1127)）。
+- **現在の Hikyaku は `network` と `tls` を使う接続方式のため、ホスト名だけでは外部への接続を許可できません。** IP アドレスが変わるサービスへ送るには、固定の IP アドレスを持つ中継サーバーが必要です。
 - SMTP の送信は、ポリシーの `timeout_ms`（既定10秒）でも打ち切られます。
 - 最後のエラーは DB に保存されます。Webhook のエラーには登録名と応答コードだけが入り、URL や秘密鍵は入りません。
 
@@ -176,6 +176,7 @@ DB のほかに、時計と接続先の許可が必要です。SMTP の資格情
 ```sh
 scripts/check.sh
 scripts/check-delivery.sh sqlite
+scripts/check-delivery.sh sqlite native
 HIKYAKU_PG_PASSWORD=... scripts/check-delivery.sh postgres
 HIKYAKU_PG_PASSWORD=... scripts/check-delivery.sh postgres native
 ```
@@ -186,7 +187,6 @@ PostgreSQL の検査には `psql` と、`127.0.0.1:5432` で動くサーバー�
 
 - 実際のメールサービスへの送信。検査用のサーバーは暗号化と認証を行いません
 - PostgreSQL への TLS 接続
-- SQLite を使うネイティブ版。Shiki 0.14.1 では最初の DB アクセスで落ちます（[shiki-lang #1064](https://github.com/ks250206/shiki-lang/issues/1064)）
 
 ## ライセンス
 

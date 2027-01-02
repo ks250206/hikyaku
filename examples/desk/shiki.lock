@@ -17,7 +17,7 @@
       "name": "hikyaku",
       "version": "0.1.0",
       "source": "path",
-      "sha256": "57137f6e02bdca6043a3bef0911f6e28d0c2ca98d2411ee976f541e4aa5577b8",
+      "sha256": "672b36e8494a5cf8c961e3c7515ed0ffdc652fba7d16b699f814f87bdb206304",
       "license": "MIT",
       "effects": [
         "Async",
@@ -35,7 +35,7 @@
       "source": "git",
       "sha256": "e027023717b2f6e059a25b8a426946ac9485fa4366d669040b774f41bd5dc837",
       "git": "https://github.com/ks250206/tehai",
-      "rev": "62e5581ca8ff4ea906b1b22e1a765ef6aa1ee8a0",
+      "rev": "ab002e5539641066f3dbfe5806f7714a58c070f4",
       "license": "MIT",
       "effects": [
         "Async",

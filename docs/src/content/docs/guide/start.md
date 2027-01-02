@@ -7,7 +7,7 @@ Hikyaku（飛脚）は、Shiki Edition 2026 向けのマルチチャネル通知
 
 ## 動作環境と依存関係
 
-- **Shiki CLI**: `0.14.1`（Edition `2026`）
+- **Shiki CLI**: `0.15.2`（Edition `2026`）
 - **データベース**: SQLite または PostgreSQL
 - **内部依存**: 永続ジョブキュー [Tehai](https://ks250206.github.io/tehai/)（`0.1.0`）
 
@@ -21,7 +21,7 @@ edition = "2026"
 license = "MIT"
 
 [dependencies]
-tehai = { git = "https://github.com/ks250206/tehai", rev = "62e5581ca8ff4ea906b1b22e1a765ef6aa1ee8a0" }
+tehai = { git = "https://github.com/ks250206/tehai", rev = "ab002e5539641066f3dbfe5806f7714a58c070f4" }
 ```
 
 アプリから Hikyaku を使う場合は、アプリと同じ親ディレクトリに `hikyaku` リポジトリを配置し、`shiki add` で追加します。
@@ -152,7 +152,7 @@ async fn run_courier(secret: String) -> Result[Unit, String] effects { Async, Cl
 
 ## サンプルを手元で試す
 
-リポジトリには問い合わせ窓口を模したサンプル（`examples/desk`）と検証スクリプトが付属しています。Shiki CLI 0.14.1、Bash、`sqlite3` CLI、OpenSSL、Python 3 があれば、外部へ一切通信せずにメール・Webhook の送信・再試行・失敗後の再送まで一通り確認できます。
+リポジトリには問い合わせ窓口を模したサンプル（`examples/desk`）と検証スクリプトが付属しています。Shiki CLI 0.15.2、Bash、`sqlite3` CLI、OpenSSL、Python 3 があれば、外部へ一切通信せずにメール・Webhook の送信・再試行・失敗後の再送まで一通り確認できます。
 
 ```sh
 git clone https://github.com/ks250206/hikyaku.git

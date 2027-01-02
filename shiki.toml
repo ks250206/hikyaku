@@ -5,4 +5,4 @@ edition = "2026"
 license = "MIT"
 
 [dependencies]
-tehai = { git = "https://github.com/ks250206/tehai", rev = "62e5581ca8ff4ea906b1b22e1a765ef6aa1ee8a0" }
+tehai = { git = "https://github.com/ks250206/tehai", rev = "ab002e5539641066f3dbfe5806f7714a58c070f4" }

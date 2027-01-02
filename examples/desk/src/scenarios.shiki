@@ -46,14 +46,14 @@ async fn inboxes(outbox: hikyaku.Outbox) -> Result[Unit, db.DbError] effects { A
   assert await outbox.read("bob", ids[0])?
   let read_at = (await outbox.inbox("bob", Some(ids[1]), 1)?)[0].read_at
   assert read_at.is_some()
-  let _ = await Task.sleep(5)
+  assert (await Task.sleep(5)).is_ok()
   assert await outbox.read("bob", ids[0])?
   assert (await outbox.inbox("bob", Some(ids[1]), 1)?)[0].read_at == read_at
   assert await outbox.read_through("bob", ids[2])? == 2
   assert await outbox.unread("bob")? == 1 && await outbox.unread("cid")? == 1
   assert (await outbox.inbox("bob", None, 0)).is_err()
   // Unread items and waiting deliveries stay.
-  let _ = await Task.sleep(5)
+  assert (await Task.sleep(5)).is_ok()
   assert await outbox.purge(60000)? == 0
   assert await outbox.purge(0)? == 3
   assert (await outbox.inbox("bob", None, 10)?).len() == 1 && await outbox.unread("ann")? == 1
@@ -70,7 +70,7 @@ async fn failures(all: hikyaku.Outbox) -> Result[Unit, db.DbError] effects { Asy
   assert failed.iter().map(fn(d: hikyaku.Delivery) { d.id }).collect() == [ids[1], ids[0]]
   assert failed[0].last_error == Some("no webhook is named unknown") && failed[1].last_error.is_some()
   assert (await outbox.failures(Some(ids[1]), 10)?).len() == 1
-  let _ = await Task.sleep(5)
+  assert (await Task.sleep(5)).is_ok()
   assert await outbox.purge(0)? == 0
   assert await outbox.retry(ids[0])? && !(await outbox.retry(ids[0])?)
   assert !(await outbox.discard(ids[0])?) && await outbox.discard(ids[1])? && !(await outbox.discard(ids[1])?)
